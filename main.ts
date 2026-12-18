@@ -15,6 +15,12 @@ import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 const SLIP = 10_000;
 const CAP_BPS = 6_500n;
 const CHURN_BARS = new Set([6, 18, 30, 42, 54, 66]);
+// Sleeve sizing, named so the exposure cap arithmetic below stays auditable
+// against the schedule header: washout 15% x2, trend 10% x3, cap 65%.
+const WASHOUT_WEIGHT_BPS = 1_500n;
+const WASHOUT_MAX = 2;
+const TREND_WEIGHT_BPS = 1_000n;
+const TREND_MAX = 3;
 
 interface Held { kind: 'W' | 'T'; entrySeq: number; entryClose: bigint; peak: bigint; weightBps: bigint }
 
@@ -24,13 +30,25 @@ let peakEquity: bigint | null = null;
 let dead = false;
 let churnOn = false;
 
+// Signed change in basis points; callers guarantee ref > 0 (closes and
+// entry/peak prices are positive), so no division guard is needed here.
+function bpsChange(now: bigint, ref: bigint): bigint {
+  return ((now - ref) * 10_000n) / ref;
+}
+
 function retBps(symbol: string, seq: number, back: number): bigint | null {
   const h = closes.get(symbol);
   if (!h || seq - back < 0) return null;
   const now = h[seq];
   const then = h[seq - back];
   if (now === null || now === undefined || then === null || then === undefined || then === 0n) return null;
-  return ((now - then) * 10_000n) / then;
+  return bpsChange(now, then);
+}
+
+function countKind(kind: 'W' | 'T'): number {
+  let n = 0;
+  for (const meta of held.values()) if (meta.kind === kind) n++;
+  return n;
 }
 
 await runBars({
@@ -51,8 +69,8 @@ await runBars({
       const pos = state.positions.get(symbol);
       if (close === null || !pos) { if (!pos) held.delete(symbol); continue; }
       if (close > meta.peak) meta.peak = close;
-      const sinceEntry = ((close - meta.entryClose) * 10_000n) / meta.entryClose;
-      const fromPeak = ((close - meta.peak) * 10_000n) / meta.peak;
+      const sinceEntry = bpsChange(close, meta.entryClose);
+      const fromPeak = bpsChange(close, meta.peak);
       const age = seq - meta.entrySeq;
       const r6 = retBps(symbol, seq, 6);
       const exit = dead
@@ -91,17 +109,17 @@ await runBars({
       }
       trend.sort((a, b) => (a.r12 > b.r12 ? -1 : a.r12 < b.r12 ? 1 : 0));
       for (const { symbol } of trend) {
-        if ([...held.values()].filter((m) => m.kind === 'T').length >= 3) break;
-        tryBuy(symbol, 'T', 1_000n);
+        if (countKind('T') >= TREND_MAX) break;
+        tryBuy(symbol, 'T', TREND_WEIGHT_BPS);
       }
       // Washout sleeve, at most two.
       for (const { symbol } of state.hello.symbols) {
-        if ([...held.values()].filter((m) => m.kind === 'W').length >= 2) break;
+        if (countKind('W') >= WASHOUT_MAX) break;
         const r6 = retBps(symbol, seq, 6);
         const r1 = retBps(symbol, seq, 1);
         const r24 = retBps(symbol, seq, 24);
         if (r6 !== null && r1 !== null && r6 < -250n && r1 > 10n && (r24 === null || r24 > -1_000n)) {
-          tryBuy(symbol, 'W', 1_500n);
+          tryBuy(symbol, 'W', WASHOUT_WEIGHT_BPS);
         }
       }
     }
